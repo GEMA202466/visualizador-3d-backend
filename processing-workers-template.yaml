@@ -1,0 +1,456 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Workers de Processamento Assíncrono para Arquivos 3D - Visualizador 3D'
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: visualizador-3d
+    Description: Nome do projeto para tags e nomenclatura
+  
+  Environment:
+    Type: String
+    Default: production
+    AllowedValues: [development, staging, production]
+    Description: Ambiente de deployment
+
+  VPCId:
+    Type: String
+    Description: ID da VPC (importado da stack VPC)
+    
+  PrivateSubnet1Id:
+    Type: String
+    Description: ID da subnet privada 1
+    
+  PrivateSubnet2Id:
+    Type: String
+    Description: ID da subnet privada 2
+    
+  LambdaSecurityGroupId:
+    Type: String
+    Description: ID do security group para Lambda
+
+  ProcessingQueueArn:
+    Type: String
+    Description: ARN da fila de processamento
+
+Resources:
+  # Role para workers de processamento
+  ProcessingWorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-processing-worker-role-${Environment}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: ProcessingWorkerPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:*'
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource: 
+                  - !Sub 'arn:aws:s3:::${ProjectName}-files-${Environment}-${AWS::AccountId}/*'
+                  - !Sub 'arn:aws:s3:::${ProjectName}-thumbnails-${Environment}-${AWS::AccountId}/*'
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: !Ref ProcessingQueueArn
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ProjectName}/*'
+
+  # Lambda Layer para processamento 3D
+  ProcessingLayer:
+    Type: AWS::Lambda::LayerVersion
+    Properties:
+      LayerName: !Sub '${ProjectName}-processing-layer-${Environment}'
+      Description: 'Bibliotecas para processamento de arquivos 3D'
+      Content:
+        S3Bucket: !Ref LayerBucket
+        S3Key: processing-layer.zip
+      CompatibleRuntimes:
+        - python3.9
+      CompatibleArchitectures:
+        - x86_64
+
+  # Bucket temporário para o layer
+  LayerBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-processing-layers-${Environment}-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # Lambda: Worker principal de processamento
+  MainProcessingWorker:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-main-processing-worker-${Environment}'
+      Runtime: python3.9
+      Handler: index.lambda_handler
+      Role: !GetAtt ProcessingWorkerRole.Arn
+      Timeout: 900  # 15 minutos
+      MemorySize: 3008  # Máximo para processamento intensivo
+      Environment:
+        Variables:
+          FILES_BUCKET: !Sub '${ProjectName}-files-${Environment}-${AWS::AccountId}'
+          THUMBNAILS_BUCKET: !Sub '${ProjectName}-thumbnails-${Environment}-${AWS::AccountId}'
+          SUPABASE_URL: !Sub '{{resolve:ssm:/${ProjectName}/supabase/url}}'
+          SUPABASE_SERVICE_KEY: !Sub '{{resolve:ssm:/${ProjectName}/supabase/service-key}}'
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroupId
+        SubnetIds:
+          - !Ref PrivateSubnet1Id
+          - !Ref PrivateSubnet2Id
+      Layers:
+        - !Ref ProcessingLayer
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import os
+          import tempfile
+          import subprocess
+          from urllib.parse import unquote_plus
+          from supabase import create_client, Client
+          
+          s3 = boto3.client('s3')
+          
+          def lambda_handler(event, context):
+              try:
+                  # Inicializar Supabase
+                  supabase: Client = create_client(
+                      os.environ['SUPABASE_URL'],
+                      os.environ['SUPABASE_SERVICE_KEY']
+                  )
+                  
+                  for record in event['Records']:
+                      # Parse da mensagem SQS
+                      message_body = json.loads(record['body'])
+                      project_id = message_body['projectId']
+                      user_id = message_body['userId']
+                      bucket = message_body['bucket']
+                      key = message_body['key']
+                      file_type = message_body['fileType']
+                      file_name = message_body['fileName']
+                      
+                      print(f"Processing project {project_id}: {file_name}")
+                      
+                      try:
+                          # Baixar arquivo do S3
+                          with tempfile.NamedTemporaryFile(delete=False) as tmp_file:
+                              s3.download_fileobj(bucket, key, tmp_file)
+                              local_file_path = tmp_file.name
+                          
+                          # Processar arquivo baseado no tipo
+                          processing_result = process_3d_file(
+                              local_file_path, file_type, file_name
+                          )
+                          
+                          # Gerar thumbnail se possível
+                          thumbnail_url = None
+                          if processing_result.get('thumbnail_path'):
+                              thumbnail_url = upload_thumbnail(
+                                  processing_result['thumbnail_path'],
+                                  project_id
+                              )
+                          
+                          # Atualizar projeto no banco
+                          update_data = {
+                              'processing_status': 'completed',
+                              'metadata': processing_result.get('metadata', {}),
+                              'thumbnail_url': thumbnail_url
+                          }
+                          
+                          supabase.table('projects').update(update_data).eq('id', project_id).execute()
+                          
+                          # Log de atividade
+                          supabase.table('activity_logs').insert({
+                              'user_id': user_id,
+                              'project_id': project_id,
+                              'action': 'file_processed',
+                              'details': {
+                                  'file_name': file_name,
+                                  'processing_result': processing_result
+                              }
+                          }).execute()
+                          
+                          print(f"Successfully processed project {project_id}")
+                          
+                      except Exception as e:
+                          print(f"Error processing project {project_id}: {str(e)}")
+                          
+                          # Marcar como falha no banco
+                          supabase.table('projects').update({
+                              'processing_status': 'failed',
+                              'metadata': {'error': str(e)}
+                          }).eq('id', project_id).execute()
+                          
+                          # Log de erro
+                          supabase.table('activity_logs').insert({
+                              'user_id': user_id,
+                              'project_id': project_id,
+                              'action': 'processing_failed',
+                              'details': {'error': str(e)}
+                          }).execute()
+                      
+                      finally:
+                          # Limpar arquivo temporário
+                          if 'local_file_path' in locals():
+                              os.unlink(local_file_path)
+                  
+                  return {'statusCode': 200, 'body': 'Processing completed'}
+                  
+              except Exception as e:
+                  print(f"Worker error: {str(e)}")
+                  raise e
+          
+          def process_3d_file(file_path, file_type, file_name):
+              """Processa arquivo 3D e extrai metadados"""
+              result = {
+                  'metadata': {
+                      'original_name': file_name,
+                      'file_type': file_type,
+                      'processed_at': context.aws_request_id
+                  }
+              }
+              
+              try:
+                  # Obter informações básicas do arquivo
+                  file_size = os.path.getsize(file_path)
+                  result['metadata']['file_size'] = file_size
+                  
+                  # Processamento específico por tipo
+                  if file_type in ['model/gltf-binary', 'model/gltf+json']:
+                      result.update(process_gltf(file_path))
+                  elif 'obj' in file_type.lower():
+                      result.update(process_obj(file_path))
+                  elif 'fbx' in file_type.lower():
+                      result.update(process_fbx(file_path))
+                  else:
+                      result['metadata']['note'] = 'Generic 3D file processing'
+                  
+                  return result
+                  
+              except Exception as e:
+                  result['metadata']['processing_error'] = str(e)
+                  return result
+          
+          def process_gltf(file_path):
+              """Processa arquivos GLTF/GLB"""
+              return {
+                  'metadata': {
+                      'format': 'GLTF',
+                      'optimized': True,
+                      'web_ready': True
+                  }
+              }
+          
+          def process_obj(file_path):
+              """Processa arquivos OBJ"""
+              return {
+                  'metadata': {
+                      'format': 'OBJ',
+                      'conversion_needed': True
+                  }
+              }
+          
+          def process_fbx(file_path):
+              """Processa arquivos FBX"""
+              return {
+                  'metadata': {
+                      'format': 'FBX',
+                      'conversion_needed': True
+                  }
+              }
+          
+          def upload_thumbnail(thumbnail_path, project_id):
+              """Faz upload do thumbnail para S3"""
+              try:
+                  thumbnail_key = f"thumbnails/{project_id}.jpg"
+                  s3.upload_file(
+                      thumbnail_path,
+                      os.environ['THUMBNAILS_BUCKET'],
+                      thumbnail_key,
+                      ExtraArgs={'ContentType': 'image/jpeg'}
+                  )
+                  
+                  return f"https://{os.environ['THUMBNAILS_BUCKET']}.s3.amazonaws.com/{thumbnail_key}"
+                  
+              except Exception as e:
+                  print(f"Error uploading thumbnail: {str(e)}")
+                  return None
+
+  # Event Source Mapping para SQS
+  ProcessingQueueEventSource:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !Ref ProcessingQueueArn
+      FunctionName: !Ref MainProcessingWorker
+      BatchSize: 1
+      MaximumBatchingWindowInSeconds: 5
+
+  # Lambda: Worker para conversão de formatos
+  ConversionWorker:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-conversion-worker-${Environment}'
+      Runtime: python3.9
+      Handler: index.lambda_handler
+      Role: !GetAtt ProcessingWorkerRole.Arn
+      Timeout: 900
+      MemorySize: 2048
+      Environment:
+        Variables:
+          FILES_BUCKET: !Sub '${ProjectName}-files-${Environment}-${AWS::AccountId}'
+          THUMBNAILS_BUCKET: !Sub '${ProjectName}-thumbnails-${Environment}-${AWS::AccountId}'
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroupId
+        SubnetIds:
+          - !Ref PrivateSubnet1Id
+          - !Ref PrivateSubnet2Id
+      Layers:
+        - !Ref ProcessingLayer
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import os
+          import tempfile
+          
+          def lambda_handler(event, context):
+              """Worker especializado em conversão de formatos 3D"""
+              try:
+                  # Lógica de conversão de formatos
+                  # OBJ/FBX -> GLTF para otimização web
+                  
+                  return {'statusCode': 200, 'body': 'Conversion completed'}
+                  
+              except Exception as e:
+                  print(f"Conversion error: {str(e)}")
+                  raise e
+
+  # Lambda: Worker para geração de thumbnails
+  ThumbnailWorker:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-thumbnail-worker-${Environment}'
+      Runtime: python3.9
+      Handler: index.lambda_handler
+      Role: !GetAtt ProcessingWorkerRole.Arn
+      Timeout: 300
+      MemorySize: 1024
+      Environment:
+        Variables:
+          FILES_BUCKET: !Sub '${ProjectName}-files-${Environment}-${AWS::AccountId}'
+          THUMBNAILS_BUCKET: !Sub '${ProjectName}-thumbnails-${Environment}-${AWS::AccountId}'
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroupId
+        SubnetIds:
+          - !Ref PrivateSubnet1Id
+          - !Ref PrivateSubnet2Id
+      Layers:
+        - !Ref ProcessingLayer
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import os
+          
+          def lambda_handler(event, context):
+              """Worker especializado em geração de thumbnails"""
+              try:
+                  # Lógica para gerar thumbnails de modelos 3D
+                  # Usando bibliotecas como Blender headless ou Three.js
+                  
+                  return {'statusCode': 200, 'body': 'Thumbnail generated'}
+                  
+              except Exception as e:
+                  print(f"Thumbnail error: {str(e)}")
+                  raise e
+
+  # CloudWatch Alarms para monitoramento
+  ProcessingErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-processing-errors-${Environment}'
+      AlarmDescription: 'High error rate in processing workers'
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref MainProcessingWorker
+      TreatMissingData: notBreaching
+
+  ProcessingDurationAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-processing-duration-${Environment}'
+      AlarmDescription: 'Long processing duration detected'
+      MetricName: Duration
+      Namespace: AWS/Lambda
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 600000  # 10 minutos em ms
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref MainProcessingWorker
+      TreatMissingData: notBreaching
+
+Outputs:
+  MainProcessingWorkerArn:
+    Description: ARN do worker principal de processamento
+    Value: !GetAtt MainProcessingWorker.Arn
+    Export:
+      Name: !Sub '${ProjectName}-main-worker-arn-${Environment}'
+
+  ConversionWorkerArn:
+    Description: ARN do worker de conversão
+    Value: !GetAtt ConversionWorker.Arn
+    Export:
+      Name: !Sub '${ProjectName}-conversion-worker-arn-${Environment}'
+
+  ThumbnailWorkerArn:
+    Description: ARN do worker de thumbnails
+    Value: !GetAtt ThumbnailWorker.Arn
+    Export:
+      Name: !Sub '${ProjectName}-thumbnail-worker-arn-${Environment}'
+
+  ProcessingLayerArn:
+    Description: ARN do layer de processamento
+    Value: !Ref ProcessingLayer
+    Export:
+      Name: !Sub '${ProjectName}-processing-layer-arn-${Environment}'

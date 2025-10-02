@@ -1,0 +1,596 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Serviço de Upload com URLs Pré-assinadas - Visualizador 3D'
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: visualizador-3d
+    Description: Nome do projeto para tags e nomenclatura
+  
+  Environment:
+    Type: String
+    Default: production
+    AllowedValues: [development, staging, production]
+    Description: Ambiente de deployment
+
+  VPCId:
+    Type: String
+    Description: ID da VPC (importado da stack VPC)
+    
+  PrivateSubnet1Id:
+    Type: String
+    Description: ID da subnet privada 1
+    
+  PrivateSubnet2Id:
+    Type: String
+    Description: ID da subnet privada 2
+    
+  LambdaSecurityGroupId:
+    Type: String
+    Description: ID do security group para Lambda
+
+Resources:
+  # S3 Bucket para arquivos 3D
+  FilesBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-files-${Environment}-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteIncompleteMultipartUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+          - Id: TransitionToIA
+            Status: Enabled
+            Transition:
+              Days: 30
+              StorageClass: STANDARD_IA
+          - Id: TransitionToGlacier
+            Status: Enabled
+            Transition:
+              Days: 90
+              StorageClass: GLACIER
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ['*']
+            AllowedMethods: [GET, PUT, POST, DELETE, HEAD]
+            AllowedOrigins: ['*']
+            ExposedHeaders: [ETag]
+            MaxAge: 3000
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt ProcessUploadFunction.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: uploads/
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-files-${Environment}'
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # S3 Bucket para thumbnails
+  ThumbnailsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-thumbnails-${Environment}-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        BlockPublicPolicy: false
+        IgnorePublicAcls: false
+        RestrictPublicBuckets: false
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ['*']
+            AllowedMethods: [GET, HEAD]
+            AllowedOrigins: ['*']
+            MaxAge: 3600
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-thumbnails-${Environment}'
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # Política para bucket de thumbnails (público para leitura)
+  ThumbnailsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ThumbnailsBucket
+      PolicyDocument:
+        Statement:
+          - Sid: PublicReadGetObject
+            Effect: Allow
+            Principal: '*'
+            Action: s3:GetObject
+            Resource: !Sub '${ThumbnailsBucket}/*'
+
+  # Role para as funções Lambda
+  UploadLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-upload-lambda-role-${Environment}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: UploadLambdaPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:*'
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:GetObjectVersion
+                Resource: 
+                  - !Sub '${FilesBucket}/*'
+                  - !Sub '${ThumbnailsBucket}/*'
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: 
+                  - !GetAtt FilesBucket.Arn
+                  - !GetAtt ThumbnailsBucket.Arn
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt ProcessingQueue.Arn
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ProjectName}/*'
+
+  # SQS Queue para processamento assíncrono
+  ProcessingQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-processing-queue-${Environment}'
+      VisibilityTimeoutSeconds: 300
+      MessageRetentionPeriod: 1209600  # 14 dias
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ProcessingDLQ.Arn
+        maxReceiveCount: 3
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-processing-queue-${Environment}'
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # Dead Letter Queue
+  ProcessingDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-processing-dlq-${Environment}'
+      MessageRetentionPeriod: 1209600  # 14 dias
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-processing-dlq-${Environment}'
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # Lambda: Gerar URL pré-assinada para upload
+  GenerateUploadUrlFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-generate-upload-url-${Environment}'
+      Runtime: nodejs18.x
+      Handler: index.handler
+      Role: !GetAtt UploadLambdaRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          FILES_BUCKET: !Ref FilesBucket
+          SUPABASE_URL: !Sub '{{resolve:ssm:/${ProjectName}/supabase/url}}'
+          SUPABASE_SERVICE_KEY: !Sub '{{resolve:ssm:/${ProjectName}/supabase/service-key}}'
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroupId
+        SubnetIds:
+          - !Ref PrivateSubnet1Id
+          - !Ref PrivateSubnet2Id
+      Code:
+        ZipFile: |
+          const AWS = require('aws-sdk');
+          const { createClient } = require('@supabase/supabase-js');
+          
+          const s3 = new AWS.S3();
+          
+          exports.handler = async (event) => {
+              const corsHeaders = {
+                  'Access-Control-Allow-Origin': '*',
+                  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+                  'Access-Control-Allow-Methods': 'POST, OPTIONS'
+              };
+              
+              if (event.httpMethod === 'OPTIONS') {
+                  return {
+                      statusCode: 200,
+                      headers: corsHeaders,
+                      body: ''
+                  };
+              }
+              
+              try {
+                  // Inicializar Supabase
+                  const supabase = createClient(
+                      process.env.SUPABASE_URL,
+                      process.env.SUPABASE_SERVICE_KEY
+                  );
+                  
+                  // Verificar autenticação
+                  const authHeader = event.headers.authorization || event.headers.Authorization;
+                  if (!authHeader) {
+                      return {
+                          statusCode: 401,
+                          headers: corsHeaders,
+                          body: JSON.stringify({ error: 'Authorization header required' })
+                      };
+                  }
+                  
+                  const { data: { user }, error: authError } = await supabase.auth.getUser(
+                      authHeader.replace('Bearer ', '')
+                  );
+                  
+                  if (authError || !user) {
+                      return {
+                          statusCode: 401,
+                          headers: corsHeaders,
+                          body: JSON.stringify({ error: 'Invalid token' })
+                      };
+                  }
+                  
+                  const { fileName, fileType, fileSize } = JSON.parse(event.body);
+                  
+                  // Validar tipo de arquivo
+                  const allowedTypes = [
+                      'model/gltf-binary',
+                      'model/gltf+json',
+                      'application/octet-stream',
+                      'model/obj',
+                      'model/fbx',
+                      'application/zip'
+                  ];
+                  
+                  if (!allowedTypes.includes(fileType)) {
+                      return {
+                          statusCode: 400,
+                          headers: corsHeaders,
+                          body: JSON.stringify({ error: 'File type not allowed' })
+                      };
+                  }
+                  
+                  // Validar tamanho do arquivo (100MB max)
+                  if (fileSize > 104857600) {
+                      return {
+                          statusCode: 400,
+                          headers: corsHeaders,
+                          body: JSON.stringify({ error: 'File size exceeds 100MB limit' })
+                      };
+                  }
+                  
+                  // Verificar limites do usuário
+                  const { data: profile } = await supabase
+                      .from('profiles')
+                      .select('storage_used, storage_limit, projects_count, projects_limit')
+                      .eq('id', user.id)
+                      .single();
+                  
+                  if (!profile) {
+                      return {
+                          statusCode: 404,
+                          headers: corsHeaders,
+                          body: JSON.stringify({ error: 'Profile not found' })
+                      };
+                  }
+                  
+                  if (profile.storage_used + fileSize > profile.storage_limit) {
+                      return {
+                          statusCode: 400,
+                          headers: corsHeaders,
+                          body: JSON.stringify({ error: 'Storage limit exceeded' })
+                      };
+                  }
+                  
+                  if (profile.projects_count >= profile.projects_limit) {
+                      return {
+                          statusCode: 400,
+                          headers: corsHeaders,
+                          body: JSON.stringify({ error: 'Projects limit exceeded' })
+                      };
+                  }
+                  
+                  // Gerar chave única para o arquivo
+                  const timestamp = Date.now();
+                  const fileKey = `uploads/${user.id}/${timestamp}-${fileName}`;
+                  
+                  // Gerar URL pré-assinada
+                  const uploadUrl = s3.getSignedUrl('putObject', {
+                      Bucket: process.env.FILES_BUCKET,
+                      Key: fileKey,
+                      ContentType: fileType,
+                      Expires: 3600, // 1 hora
+                      Metadata: {
+                          userId: user.id,
+                          originalName: fileName,
+                          uploadTimestamp: timestamp.toString()
+                      }
+                  });
+                  
+                  return {
+                      statusCode: 200,
+                      headers: corsHeaders,
+                      body: JSON.stringify({
+                          uploadUrl,
+                          fileKey,
+                          expiresIn: 3600
+                      })
+                  };
+                  
+              } catch (error) {
+                  console.error('Error:', error);
+                  return {
+                      statusCode: 500,
+                      headers: corsHeaders,
+                      body: JSON.stringify({ error: error.message })
+                  };
+              }
+          };
+
+  # Lambda: Processar upload concluído
+  ProcessUploadFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-process-upload-${Environment}'
+      Runtime: nodejs18.x
+      Handler: index.handler
+      Role: !GetAtt UploadLambdaRole.Arn
+      Timeout: 300
+      MemorySize: 512
+      Environment:
+        Variables:
+          FILES_BUCKET: !Ref FilesBucket
+          THUMBNAILS_BUCKET: !Ref ThumbnailsBucket
+          PROCESSING_QUEUE: !Ref ProcessingQueue
+          SUPABASE_URL: !Sub '{{resolve:ssm:/${ProjectName}/supabase/url}}'
+          SUPABASE_SERVICE_KEY: !Sub '{{resolve:ssm:/${ProjectName}/supabase/service-key}}'
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroupId
+        SubnetIds:
+          - !Ref PrivateSubnet1Id
+          - !Ref PrivateSubnet2Id
+      Code:
+        ZipFile: |
+          const AWS = require('aws-sdk');
+          const { createClient } = require('@supabase/supabase-js');
+          
+          const s3 = new AWS.S3();
+          const sqs = new AWS.SQS();
+          
+          exports.handler = async (event) => {
+              try {
+                  // Inicializar Supabase
+                  const supabase = createClient(
+                      process.env.SUPABASE_URL,
+                      process.env.SUPABASE_SERVICE_KEY
+                  );
+                  
+                  for (const record of event.Records) {
+                      const bucket = record.s3.bucket.name;
+                      const key = decodeURIComponent(record.s3.object.key.replace(/\+/g, ' '));
+                      
+                      console.log(`Processing upload: ${key}`);
+                      
+                      // Obter metadados do arquivo
+                      const headResult = await s3.headObject({
+                          Bucket: bucket,
+                          Key: key
+                      }).promise();
+                      
+                      const userId = headResult.Metadata.userid;
+                      const originalName = headResult.Metadata.originalname;
+                      const fileSize = headResult.ContentLength;
+                      const fileType = headResult.ContentType;
+                      
+                      if (!userId) {
+                          console.error('User ID not found in metadata');
+                          continue;
+                      }
+                      
+                      // Criar registro do projeto no banco
+                      const { data: project, error: projectError } = await supabase
+                          .from('projects')
+                          .insert({
+                              user_id: userId,
+                              name: originalName.replace(/\.[^/.]+$/, ''), // Remove extensão
+                              file_name: originalName,
+                              file_size: fileSize,
+                              file_type: fileType,
+                              file_url: `https://${bucket}.s3.amazonaws.com/${key}`,
+                              processing_status: 'processing'
+                          })
+                          .select()
+                          .single();
+                      
+                      if (projectError) {
+                          console.error('Error creating project:', projectError);
+                          continue;
+                      }
+                      
+                      // Enviar para fila de processamento
+                      await sqs.sendMessage({
+                          QueueUrl: process.env.PROCESSING_QUEUE,
+                          MessageBody: JSON.stringify({
+                              projectId: project.id,
+                              userId: userId,
+                              bucket: bucket,
+                              key: key,
+                              fileType: fileType,
+                              fileName: originalName
+                          })
+                      }).promise();
+                      
+                      console.log(`Project created and queued for processing: ${project.id}`);
+                  }
+                  
+                  return { statusCode: 200, body: 'Success' };
+                  
+              } catch (error) {
+                  console.error('Error processing upload:', error);
+                  throw error;
+              }
+          };
+
+  # Permissão para S3 invocar Lambda
+  ProcessUploadPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ProcessUploadFunction
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !GetAtt FilesBucket.Arn
+
+  # API Gateway para upload
+  UploadAPI:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub '${ProjectName}-upload-api-${Environment}'
+      Description: 'API para serviço de upload'
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+
+  # Recurso /upload-url
+  UploadUrlResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref UploadAPI
+      ParentId: !GetAtt UploadAPI.RootResourceId
+      PathPart: upload-url
+
+  # Método POST /upload-url
+  UploadUrlMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref UploadAPI
+      ResourceId: !Ref UploadUrlResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${GenerateUploadUrlFunction.Arn}/invocations'
+
+  # Método OPTIONS para CORS
+  UploadUrlOptionsMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref UploadAPI
+      ResourceId: !Ref UploadUrlResource
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: MOCK
+        IntegrationResponses:
+          - StatusCode: 200
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Headers: "'authorization,content-type,x-client-info,apikey'"
+              method.response.header.Access-Control-Allow-Methods: "'POST,OPTIONS'"
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+        RequestTemplates:
+          application/json: '{"statusCode": 200}'
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Headers: true
+            method.response.header.Access-Control-Allow-Methods: true
+            method.response.header.Access-Control-Allow-Origin: true
+
+  # Deploy da API
+  UploadAPIDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - UploadUrlMethod
+      - UploadUrlOptionsMethod
+    Properties:
+      RestApiId: !Ref UploadAPI
+      StageName: !Ref Environment
+
+  # Permissão para API Gateway invocar Lambda
+  UploadUrlLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref GenerateUploadUrlFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${UploadAPI}/*/*'
+
+Outputs:
+  FilesBucketName:
+    Description: Nome do bucket de arquivos
+    Value: !Ref FilesBucket
+    Export:
+      Name: !Sub '${ProjectName}-files-bucket-${Environment}'
+
+  ThumbnailsBucketName:
+    Description: Nome do bucket de thumbnails
+    Value: !Ref ThumbnailsBucket
+    Export:
+      Name: !Sub '${ProjectName}-thumbnails-bucket-${Environment}'
+
+  UploadAPIUrl:
+    Description: URL da API de upload
+    Value: !Sub 'https://${UploadAPI}.execute-api.${AWS::Region}.amazonaws.com/${Environment}'
+    Export:
+      Name: !Sub '${ProjectName}-upload-api-url-${Environment}'
+
+  ProcessingQueueUrl:
+    Description: URL da fila de processamento
+    Value: !Ref ProcessingQueue
+    Export:
+      Name: !Sub '${ProjectName}-processing-queue-url-${Environment}'
+
+  ProcessingQueueArn:
+    Description: ARN da fila de processamento
+    Value: !GetAtt ProcessingQueue.Arn
+    Export:
+      Name: !Sub '${ProjectName}-processing-queue-arn-${Environment}'

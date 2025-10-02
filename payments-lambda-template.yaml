@@ -1,0 +1,439 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Lambda Functions para sistema de pagamentos Stripe - Visualizador 3D'
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: visualizador-3d
+    Description: Nome do projeto para tags e nomenclatura
+  
+  Environment:
+    Type: String
+    Default: production
+    AllowedValues: [development, staging, production]
+    Description: Ambiente de deployment
+
+  VPCId:
+    Type: String
+    Description: ID da VPC (importado da stack VPC)
+    
+  PrivateSubnet1Id:
+    Type: String
+    Description: ID da subnet privada 1
+    
+  PrivateSubnet2Id:
+    Type: String
+    Description: ID da subnet privada 2
+    
+  LambdaSecurityGroupId:
+    Type: String
+    Description: ID do security group para Lambda
+
+Resources:
+  # Role para as funções Lambda
+  PaymentsLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-payments-lambda-role-${Environment}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: PaymentsLambdaPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:*'
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref StripeSecrets
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ProjectName}/*'
+
+  # Secrets Manager para chaves do Stripe
+  StripeSecrets:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${ProjectName}-stripe-secrets-${Environment}'
+      Description: 'Chaves secretas do Stripe para pagamentos'
+      SecretString: !Sub |
+        {
+          "stripe_secret_key": "sk_live_SUBSTITUA_PELA_CHAVE_REAL",
+          "stripe_webhook_secret": "whsec_SUBSTITUA_PELO_WEBHOOK_SECRET_REAL"
+        }
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-stripe-secrets-${Environment}'
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # Layer para dependências compartilhadas
+  PaymentsLayer:
+    Type: AWS::Lambda::LayerVersion
+    Properties:
+      LayerName: !Sub '${ProjectName}-payments-layer-${Environment}'
+      Description: 'Dependências compartilhadas para funções de pagamento'
+      Content:
+        S3Bucket: !Ref LayerBucket
+        S3Key: payments-layer.zip
+      CompatibleRuntimes:
+        - nodejs18.x
+      CompatibleArchitectures:
+        - x86_64
+
+  # Bucket temporário para o layer (será removido após deploy)
+  LayerBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-lambda-layers-${Environment}-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # Lambda: Criar sessão de checkout
+  CreateCheckoutSessionFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-create-checkout-${Environment}'
+      Runtime: nodejs18.x
+      Handler: index.handler
+      Role: !GetAtt PaymentsLambdaRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          STRIPE_SECRET_KEY_ARN: !Ref StripeSecrets
+          SUPABASE_URL: !Sub '{{resolve:ssm:/${ProjectName}/supabase/url}}'
+          SUPABASE_SERVICE_KEY: !Sub '{{resolve:ssm:/${ProjectName}/supabase/service-key}}'
+          FRONTEND_URL: !Sub '{{resolve:ssm:/${ProjectName}/frontend/url}}'
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroupId
+        SubnetIds:
+          - !Ref PrivateSubnet1Id
+          - !Ref PrivateSubnet2Id
+      Layers:
+        - !Ref PaymentsLayer
+      Code:
+        ZipFile: |
+          const AWS = require('aws-sdk');
+          const stripe = require('stripe');
+          
+          const secretsManager = new AWS.SecretsManager();
+          
+          exports.handler = async (event) => {
+              try {
+                  // Obter chaves do Stripe do Secrets Manager
+                  const secret = await secretsManager.getSecretValue({
+                      SecretId: process.env.STRIPE_SECRET_KEY_ARN
+                  }).promise();
+                  
+                  const secrets = JSON.parse(secret.SecretString);
+                  const stripeClient = stripe(secrets.stripe_secret_key);
+                  
+                  const { priceId, userId, userEmail } = JSON.parse(event.body);
+                  
+                  // Criar sessão de checkout
+                  const session = await stripeClient.checkout.sessions.create({
+                      payment_method_types: ['card'],
+                      line_items: [{
+                          price: priceId,
+                          quantity: 1,
+                      }],
+                      mode: 'subscription',
+                      success_url: `${process.env.FRONTEND_URL}/dashboard?success=true&session_id={CHECKOUT_SESSION_ID}`,
+                      cancel_url: `${process.env.FRONTEND_URL}/pricing?canceled=true`,
+                      customer_email: userEmail,
+                      metadata: {
+                          userId: userId
+                      }
+                  });
+                  
+                  return {
+                      statusCode: 200,
+                      headers: {
+                          'Access-Control-Allow-Origin': '*',
+                          'Access-Control-Allow-Headers': 'Content-Type',
+                          'Content-Type': 'application/json'
+                      },
+                      body: JSON.stringify({ sessionId: session.id })
+                  };
+              } catch (error) {
+                  console.error('Error:', error);
+                  return {
+                      statusCode: 500,
+                      headers: {
+                          'Access-Control-Allow-Origin': '*',
+                          'Content-Type': 'application/json'
+                      },
+                      body: JSON.stringify({ error: error.message })
+                  };
+              }
+          };
+
+  # Lambda: Webhook do Stripe
+  StripeWebhookFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-stripe-webhook-${Environment}'
+      Runtime: nodejs18.x
+      Handler: index.handler
+      Role: !GetAtt PaymentsLambdaRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          STRIPE_SECRET_KEY_ARN: !Ref StripeSecrets
+          SUPABASE_URL: !Sub '{{resolve:ssm:/${ProjectName}/supabase/url}}'
+          SUPABASE_SERVICE_KEY: !Sub '{{resolve:ssm:/${ProjectName}/supabase/service-key}}'
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroupId
+        SubnetIds:
+          - !Ref PrivateSubnet1Id
+          - !Ref PrivateSubnet2Id
+      Layers:
+        - !Ref PaymentsLayer
+      Code:
+        ZipFile: |
+          const AWS = require('aws-sdk');
+          const stripe = require('stripe');
+          const { createClient } = require('@supabase/supabase-js');
+          
+          const secretsManager = new AWS.SecretsManager();
+          
+          exports.handler = async (event) => {
+              try {
+                  // Obter chaves do Secrets Manager
+                  const secret = await secretsManager.getSecretValue({
+                      SecretId: process.env.STRIPE_SECRET_KEY_ARN
+                  }).promise();
+                  
+                  const secrets = JSON.parse(secret.SecretString);
+                  const stripeClient = stripe(secrets.stripe_secret_key);
+                  
+                  // Verificar assinatura do webhook
+                  const sig = event.headers['stripe-signature'];
+                  let stripeEvent;
+                  
+                  try {
+                      stripeEvent = stripeClient.webhooks.constructEvent(
+                          event.body,
+                          sig,
+                          secrets.stripe_webhook_secret
+                      );
+                  } catch (err) {
+                      console.error('Webhook signature verification failed:', err.message);
+                      return { statusCode: 400, body: 'Webhook signature verification failed' };
+                  }
+                  
+                  // Inicializar Supabase
+                  const supabase = createClient(
+                      process.env.SUPABASE_URL,
+                      process.env.SUPABASE_SERVICE_KEY
+                  );
+                  
+                  // Processar eventos do Stripe
+                  switch (stripeEvent.type) {
+                      case 'checkout.session.completed':
+                          const session = stripeEvent.data.object;
+                          await handleCheckoutCompleted(supabase, session);
+                          break;
+                          
+                      case 'invoice.payment_succeeded':
+                          const invoice = stripeEvent.data.object;
+                          await handlePaymentSucceeded(supabase, invoice);
+                          break;
+                          
+                      case 'invoice.payment_failed':
+                          const failedInvoice = stripeEvent.data.object;
+                          await handlePaymentFailed(supabase, failedInvoice);
+                          break;
+                          
+                      case 'customer.subscription.deleted':
+                          const subscription = stripeEvent.data.object;
+                          await handleSubscriptionCanceled(supabase, subscription);
+                          break;
+                          
+                      default:
+                          console.log(`Unhandled event type: ${stripeEvent.type}`);
+                  }
+                  
+                  return { statusCode: 200, body: 'Success' };
+              } catch (error) {
+                  console.error('Webhook error:', error);
+                  return { statusCode: 500, body: error.message };
+              }
+          };
+          
+          async function handleCheckoutCompleted(supabase, session) {
+              const userId = session.metadata.userId;
+              const subscriptionId = session.subscription;
+              
+              await supabase
+                  .from('profiles')
+                  .update({
+                      subscription_id: subscriptionId,
+                      subscription_status: 'active',
+                      subscription_plan: getPlanFromPriceId(session.display_items[0].price.id)
+                  })
+                  .eq('id', userId);
+          }
+          
+          async function handlePaymentSucceeded(supabase, invoice) {
+              const subscriptionId = invoice.subscription;
+              
+              await supabase
+                  .from('profiles')
+                  .update({ subscription_status: 'active' })
+                  .eq('subscription_id', subscriptionId);
+          }
+          
+          async function handlePaymentFailed(supabase, invoice) {
+              const subscriptionId = invoice.subscription;
+              
+              await supabase
+                  .from('profiles')
+                  .update({ subscription_status: 'past_due' })
+                  .eq('subscription_id', subscriptionId);
+          }
+          
+          async function handleSubscriptionCanceled(supabase, subscription) {
+              await supabase
+                  .from('profiles')
+                  .update({ 
+                      subscription_status: 'cancelled',
+                      subscription_plan: 'free'
+                  })
+                  .eq('subscription_id', subscription.id);
+          }
+          
+          function getPlanFromPriceId(priceId) {
+              const planMapping = {
+                  'price_basic': 'basic',
+                  'price_pro': 'pro',
+                  'price_enterprise': 'enterprise'
+              };
+              return planMapping[priceId] || 'free';
+          }
+
+  # API Gateway para as funções Lambda
+  PaymentsAPI:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub '${ProjectName}-payments-api-${Environment}'
+      Description: 'API para sistema de pagamentos'
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+
+  # Recurso /checkout
+  CheckoutResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref PaymentsAPI
+      ParentId: !GetAtt PaymentsAPI.RootResourceId
+      PathPart: checkout
+
+  # Método POST /checkout
+  CheckoutMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref PaymentsAPI
+      ResourceId: !Ref CheckoutResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${CreateCheckoutSessionFunction.Arn}/invocations'
+
+  # Recurso /webhook
+  WebhookResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref PaymentsAPI
+      ParentId: !GetAtt PaymentsAPI.RootResourceId
+      PathPart: webhook
+
+  # Método POST /webhook
+  WebhookMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref PaymentsAPI
+      ResourceId: !Ref WebhookResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${StripeWebhookFunction.Arn}/invocations'
+
+  # Deploy da API
+  PaymentsAPIDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - CheckoutMethod
+      - WebhookMethod
+    Properties:
+      RestApiId: !Ref PaymentsAPI
+      StageName: !Ref Environment
+
+  # Permissões para API Gateway invocar Lambda
+  CheckoutLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref CreateCheckoutSessionFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${PaymentsAPI}/*/*'
+
+  WebhookLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref StripeWebhookFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${PaymentsAPI}/*/*'
+
+Outputs:
+  PaymentsAPIUrl:
+    Description: URL da API de pagamentos
+    Value: !Sub 'https://${PaymentsAPI}.execute-api.${AWS::Region}.amazonaws.com/${Environment}'
+    Export:
+      Name: !Sub '${ProjectName}-payments-api-url-${Environment}'
+
+  StripeSecretsArn:
+    Description: ARN do Secrets Manager com chaves do Stripe
+    Value: !Ref StripeSecrets
+    Export:
+      Name: !Sub '${ProjectName}-stripe-secrets-arn-${Environment}'
+
+  CheckoutFunctionArn:
+    Description: ARN da função Lambda de checkout
+    Value: !GetAtt CreateCheckoutSessionFunction.Arn
+    Export:
+      Name: !Sub '${ProjectName}-checkout-function-arn-${Environment}'
+
+  WebhookFunctionArn:
+    Description: ARN da função Lambda de webhook
+    Value: !GetAtt StripeWebhookFunction.Arn
+    Export:
+      Name: !Sub '${ProjectName}-webhook-function-arn-${Environment}'
